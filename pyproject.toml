@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotify-explicit-fix-prototype"
+version = "0.1.0"
+description = "Fixture-backed prototype plus a secure read-only Spotify playlist scanner"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=42,<51",
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "uvicorn>=0.30,<1",
+]
+
+[project.scripts]
+spotify-explicit-fix-demo = "spotify_explicit_fix.cli:main"
+spotify-explicit-fix-web = "spotify_explicit_fix.web.__main__:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+cache_dir = "pytest-cache/.pytest_cache"
+addopts = "--basetemp=pytest-cache/test-tmp"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

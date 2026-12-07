@@ -58,6 +58,25 @@ def bound_session(store: Store, *, user_id: str = "spotify-user", access: str = 
     return store.get_session(session.id)
 
 
+def test_homepage_serves_static_navigation_without_credentials(settings: Settings):
+    app = create_app(settings, transport=httpx.MockTransport(lambda _request: httpx.Response(500)))
+    with TestClient(app) as browser:
+        response = browser.get("/")
+
+    assert response.status_code == 200
+    assert "Account status" in response.text
+    assert 'href="http://127.0.0.1:8000/login"' in response.text
+    assert 'href="http://127.0.0.1:8000/playlists"' in response.text
+    assert 'href="http://127.0.0.1:8000/clean-all"' in response.text
+    assert "python -m spotify_explicit_fix.web" in response.text
+    assert "Spotify API" in response.text
+    assert "csrf_token" not in response.text
+    assert "client_secret" not in response.text
+    assert "code_verifier" not in response.text
+    assert "password" not in response.text
+    assert "<input" not in response.text
+
+
 def test_authorize_url_uses_pkce_exact_redirect_and_canonical_scopes(settings: Settings):
     app = create_app(settings, transport=httpx.MockTransport(lambda _request: httpx.Response(500)))
     with TestClient(app, follow_redirects=False) as browser:

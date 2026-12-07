@@ -7,11 +7,12 @@ import json
 import re
 import secrets
 from dataclasses import asdict
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .auth import AuthError, AuthService
 from .clean_runs import CleanRunService
@@ -23,6 +24,7 @@ from .spotify_client import SpotifyClient, SpotifyError, SpotifyForbidden
 from .store import Session, Store, StoreError
 
 SESSION_COOKIE = "spotify_explicit_fix_session"
+HOMEPAGE_PATH = Path(__file__).with_name("static") / "index.html"
 
 
 def _page(title: str, body: str, status_code: int = 200) -> HTMLResponse:
@@ -175,24 +177,8 @@ def create_app(
                     "requested_scopes": list(SCOPES),
                 }
             )
-        elif session.user_id:
-            response = _page(
-                "Connected",
-                "<h1>Spotify Explicit Fix</h1><p>Spotify is connected. Scanning and review are read-only; an approved plan can create a new private copy without modifying the source.</p>"
-                "<p><a href='/playlists'>Choose a playlist to scan</a></p>"
-                "<p><a href='/clean-all'>Clean all owned playlists</a> <span class='muted'>(creates cleaner copies; originals stay unchanged until you separately confirm replacement).</span></p>"
-                f"<form method='post' action='/disconnect'><input type='hidden' name='csrf_token' value='{html.escape(session.csrf_token)}'>"
-                "<button type='submit'>Disconnect and delete local credentials</button></form>"
-                "<p class='muted'>Disconnecting removes credentials from this app. To revoke authorization at Spotify too, remove the app in Spotify account settings.</p>",
-            )
         else:
-            permissions = ", ".join(SCOPES)
-            response = _page(
-                "Connect",
-                "<h1>Spotify Explicit Fix</h1><p>Connect Spotify to list and scan accessible playlists. Scans are read-only.</p>"
-                f"<p>The consent screen requests only: <code>{html.escape(permissions)}</code>. A future playlist-copy or original-edit milestone must request fresh authorization for the specific modify scope it needs. This build has no Spotify write method or route.</p>"
-                "<p><a href='/login'>Connect Spotify</a></p>",
-            )
+            response = FileResponse(HOMEPAGE_PATH, media_type="text/html")
         if created:
             _set_session_cookie(response, session, settings)
         return response

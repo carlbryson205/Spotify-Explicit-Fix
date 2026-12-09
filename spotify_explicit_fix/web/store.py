@@ -114,7 +114,8 @@ class Store:
                     source_playlist_id TEXT NOT NULL, source_name TEXT NOT NULL, source_snapshot TEXT NOT NULL,
                     before_uris_json TEXT NOT NULL, before_hash TEXT NOT NULL,
                     after_uris_json TEXT NOT NULL, after_hash TEXT NOT NULL,
-                    approvals_json TEXT NOT NULL, resolver_version TEXT NOT NULL,
+                    approvals_json TEXT NOT NULL, omissions_json TEXT NOT NULL DEFAULT '[]',
+                    resolver_version TEXT NOT NULL,
                     plan_hash TEXT NOT NULL, sealed_at REAL NOT NULL, expires_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS plans_user ON plans(user_id, id);
@@ -178,6 +179,9 @@ class Store:
                     """UPDATE scans SET lossless=0,
                        lossless_reason='This scan predates source-availability validation; run a new scan.'"""
                 )
+            plan_columns = {row["name"] for row in db.execute("PRAGMA table_info(plans)")}
+            if "omissions_json" not in plan_columns:
+                db.execute("ALTER TABLE plans ADD COLUMN omissions_json TEXT NOT NULL DEFAULT '[]'")
 
     def create_session(self, ttl_seconds: int) -> Session:
         now = self._clock()

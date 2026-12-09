@@ -272,4 +272,6 @@ class JobService:
             "next_chunk": job.next_chunk,
             "error": job.error,
             "approved_replacements": len(plan.approvals),
+            "omitted_occurrences": len(plan.omissions),
+            "omissions": plan.omissions,
         }

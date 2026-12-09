@@ -59,6 +59,7 @@ class SealedPlan:
     after_uris: list[str]
     after_hash: str
     approvals: list[dict[str, Any]]
+    omissions: list[dict[str, Any]]
     resolver_version: str
     plan_hash: str
     expires_at: float
@@ -153,16 +154,30 @@ class PlanService:
             return f"Position {position} is restricted in the current user context and cannot be copied safely."
         return None
 
+    @classmethod
+    def _copy_omissions(cls, scan: StoredScan) -> list[dict[str, Any]]:
+        omissions: list[dict[str, Any]] = []
+        for occurrence_data in scan.occurrences:
+            position = int(occurrence_data["position"])
+            item = normalize_occurrence(occurrence_data.get("raw_wrapper"), position)
+            reason = cls._copy_blocker(item)
+            if reason:
+                omissions.append(
+                    {"position": position, "name": item.name, "uri": item.raw_uri, "reason": reason}
+                )
+        return omissions
+
     async def review(self, session_id: str, user_id: str, scan_id: str) -> dict[str, Any]:
         scan = self.get_scan(user_id, scan_id)
         now = self.clock()
         with self.store._connect() as db:
             existing = db.execute(
-                "SELECT id,position,candidate_json,expires_at FROM evidence WHERE scan_id=? AND user_id=? AND expires_at>?",
+                "SELECT id,position,candidate_json,expires_at FROM evidence WHERE scan_id=? AND user_id=? AND expires_at>? "
+                "ORDER BY position,rowid",
                 (scan_id, user_id, now),
             ).fetchall()
         if existing:
-            return self._review_payload(scan, existing)
+            return self._review_payload(scan, existing, self._draft_choices(user_id, scan_id))
         evidence_rows: list[tuple[str, int, str, float]] = []
         searches = 0
         for occurrence_data in scan.occurrences:
@@ -191,13 +206,14 @@ class PlanService:
                     (evidence_id, scan_id, user_id, position, payload, RESOLVER_VERSION, now, expires_at),
                 )
             rows = db.execute(
-                "SELECT id,position,candidate_json,expires_at FROM evidence WHERE scan_id=? AND user_id=?",
-                (scan_id, user_id),
+                """SELECT id,position,candidate_json,expires_at FROM evidence
+                   WHERE scan_id=? AND user_id=? AND expires_at>? ORDER BY position,rowid""",
+                (scan_id, user_id, now),
             ).fetchall()
-        return self._review_payload(scan, rows)
+        return self._review_payload(scan, rows, self._draft_choices(user_id, scan_id))
 
     @staticmethod
-    def _review_payload(scan: StoredScan, rows) -> dict[str, Any]:
+    def _review_payload(scan: StoredScan, rows, draft_choices: dict[str, str | None]) -> dict[str, Any]:
         offered: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             candidate = json.loads(row["candidate_json"])
@@ -211,12 +227,23 @@ class PlanService:
             "playlist_name": scan.playlist_name,
             "lossless_private_copy": scan.lossless,
             "lossless_reason": scan.lossless_reason,
+            "copy_omissions": PlanService._copy_omissions(scan),
+            "omission_policy": "Blocked source occurrences are omitted unless an approved replacement is selected.",
             "occurrences": scan.occurrences,
             "offered_candidates": offered,
-            "default": "keep_original",
+            "draft_choices": draft_choices,
+            "default": "first_offered_clean_candidate_else_keep_or_omit",
         }
 
-    def set_choices(self, user_id: str, scan_id: str, choices: dict[int, str | None]) -> None:
+    def _draft_choices(self, user_id: str, scan_id: str) -> dict[str, str | None]:
+        with self.store._connect() as db:
+            draft = db.execute(
+                "SELECT choices_json FROM drafts WHERE scan_id=? AND user_id=?", (scan_id, user_id)
+            ).fetchone()
+        choices = json.loads(draft["choices_json"]) if draft else {}
+        return choices if isinstance(choices, dict) else {}
+
+    def set_choices(self, user_id: str, scan_id: str, choices: dict[int, str | None]) -> dict[int, str | None]:
         scan = self.get_scan(user_id, scan_id)
         if len(choices) > len(scan.occurrences):
             raise StoreError("Too many draft selections.")
@@ -242,6 +269,7 @@ class PlanService:
                    ON CONFLICT(scan_id) DO UPDATE SET choices_json=excluded.choices_json,updated_at=excluded.updated_at""",
                 (scan_id, user_id, canonical_json(normalized), now),
             )
+        return {int(position): evidence_id for position, evidence_id in normalized.items()}
 
     async def _preflight(self, session_id: str, user_id: str, scan: StoredScan) -> None:
         metadata = await self.client.get_playlist(session_id, scan.playlist_id)
@@ -260,21 +288,22 @@ class PlanService:
                 db.execute("UPDATE scans SET invalidated=1 WHERE id=?", (scan.id,))
             raise SpotifyForbidden(reason or "The source playlist changed. Run a new scan.")
 
-    async def seal(self, session_id: str, user_id: str, scan_id: str) -> SealedPlan:
+    async def seal(
+        self, session_id: str, user_id: str, scan_id: str, *, choices: dict[int, str | None] | None = None
+    ) -> SealedPlan:
         scan = self.get_scan(user_id, scan_id)
-        if not scan.lossless:
-            raise StoreError(scan.lossless_reason or "This scan cannot be copied losslessly.")
+        # Capture choices before preflight awaits network I/O so another tab cannot alter this seal.
+        choice_snapshot = dict(choices) if choices is not None else {
+            int(position): evidence_id for position, evidence_id in self._draft_choices(user_id, scan_id).items()
+        }
         await self._preflight(session_id, user_id, scan)
         with self.store._connect() as db:
-            draft = db.execute("SELECT choices_json FROM drafts WHERE scan_id=? AND user_id=?", (scan_id, user_id)).fetchone()
-            choices = json.loads(draft["choices_json"]) if draft else {}
-            after = list(scan.before_uris)
             approvals: list[dict[str, Any]] = []
+            approved_by_position: dict[int, str] = {}
             evidence_expiries: list[float] = []
-            for position_text, evidence_id in choices.items():
+            for position, evidence_id in choice_snapshot.items():
                 if not evidence_id:
                     continue
-                position = int(position_text)
                 row = db.execute(
                     """SELECT candidate_json,expires_at FROM evidence WHERE id=? AND scan_id=? AND user_id=?
                        AND position=? AND expires_at>?""",
@@ -283,11 +312,9 @@ class PlanService:
                 if not row:
                     raise StoreError("Candidate evidence expired; review the scan again.")
                 candidate = json.loads(row["candidate_json"])
-                after[position] = candidate["uri"]
                 approvals.append({"position": position, "evidence_id": evidence_id, "uri": candidate["uri"]})
+                approved_by_position[position] = candidate["uri"]
                 evidence_expiries.append(float(row["expires_at"]))
-        if not approvals:
-            raise StoreError("Approve at least one offered replacement before sealing a plan.")
         for approval in approvals:
             position = approval["position"]
             wrapper = scan.occurrences[position].get("raw_wrapper") or {}
@@ -296,25 +323,52 @@ class PlanService:
             qualified = qualify_candidate(source_item, fresh) if isinstance(source_item, dict) else None
             if not qualified or qualified.uri != approval["uri"]:
                 raise StoreError("A selected candidate is no longer eligible; review the scan again.")
+
+        after_strings: list[str] = []
+        omissions: list[dict[str, Any]] = []
+        for occurrence_data in scan.occurrences:
+            position = int(occurrence_data["position"])
+            if position in approved_by_position:
+                after_strings.append(approved_by_position[position])
+                continue
+            item = normalize_occurrence(occurrence_data.get("raw_wrapper"), position)
+            reason = self._copy_blocker(item)
+            if reason:
+                omissions.append(
+                    {"position": position, "name": item.name, "uri": item.raw_uri, "reason": reason}
+                )
+                continue
+            if not isinstance(item.raw_uri, str) or not re.fullmatch(
+                r"spotify:(?:track|episode):[A-Za-z0-9]{22}", item.raw_uri
+            ):
+                raise StoreError(f"Position {position} cannot be represented safely in a private copy.")
+            after_strings.append(item.raw_uri)
+
+        if not approvals and not omissions:
+            raise StoreError("Approve at least one offered replacement before sealing a plan.")
         before = [value for value in scan.before_uris if isinstance(value, str)]
-        after_strings = [value for value in after if isinstance(value, str)]
         sealed_at = self.clock()
         context_expires_at = min([sealed_at + PLAN_TTL, *evidence_expiries])
         core = {
             "user_id": user_id, "scan_id": scan.id, "source_playlist_id": scan.playlist_id,
             "source_name": scan.playlist_name, "source_snapshot": scan.snapshot_id,
             "before_uris": before, "before_hash": scan.before_hash, "after_uris": after_strings,
-            "after_hash": value_hash(after_strings), "approvals": approvals,
+            "after_hash": value_hash(after_strings), "approvals": approvals, "omissions": omissions,
             "resolver_version": RESOLVER_VERSION, "context_expires_at": context_expires_at,
         }
         plan_id, plan_hash = secrets.token_urlsafe(24), value_hash(core)
         with self.store._connect() as db:
             db.execute(
-                """INSERT INTO plans VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO plans(
+                       id,user_id,scan_id,source_playlist_id,source_name,source_snapshot,
+                       before_uris_json,before_hash,after_uris_json,after_hash,approvals_json,
+                       omissions_json,resolver_version,plan_hash,sealed_at,expires_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     plan_id,user_id,scan.id,scan.playlist_id,scan.playlist_name,scan.snapshot_id,
                     canonical_json(before),scan.before_hash,canonical_json(after_strings),core["after_hash"],
-                    canonical_json(approvals),RESOLVER_VERSION,plan_hash,sealed_at,context_expires_at,
+                    canonical_json(approvals),canonical_json(omissions),RESOLVER_VERSION,plan_hash,
+                    sealed_at,context_expires_at,
                 ),
             )
         return self.get_plan(user_id, plan_id)
@@ -334,7 +388,7 @@ class PlanService:
             row["id"],row["user_id"],row["scan_id"],row["source_playlist_id"],row["source_name"],
             row["source_snapshot"],json.loads(row["before_uris_json"]),row["before_hash"],
             json.loads(row["after_uris_json"]),row["after_hash"],json.loads(row["approvals_json"]),
-            row["resolver_version"],row["plan_hash"],float(row["expires_at"]),
+            json.loads(row["omissions_json"]),row["resolver_version"],row["plan_hash"],float(row["expires_at"]),
         )
 
     async def preflight_plan(

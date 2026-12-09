@@ -25,26 +25,41 @@ from .store import Session, Store, StoreError
 
 SESSION_COOKIE = "spotify_explicit_fix_session"
 HOMEPAGE_PATH = Path(__file__).with_name("static") / "index.html"
+STYLES_PATH = HOMEPAGE_PATH.with_name("companion.css")
 
 
 def _page(title: str, body: str, status_code: int = 200) -> HTMLResponse:
+    active = "batch" if title in {"Authorize cleaning", "Clean all owned playlists", "Cleaning progress"} else "library"
+    library_current = " aria-current='page'" if active == "library" and title == "Playlists" else ""
+    batch_current = " aria-current='page'" if active == "batch" and title != "Cleaning progress" else ""
     return HTMLResponse(
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{html.escape(title)} · Spotify Explicit Fix</title>"
-        "<style>body{font:16px system-ui;max-width:920px;margin:3rem auto;padding:0 1rem;line-height:1.5}"
-        "a,button,select{font:inherit}.muted{color:#555}.error{border-left:4px solid #b20;padding:.75rem}"
-        ".notice{border-left:4px solid #1769aa;padding:.75rem}.status{font-weight:600}label{display:block;font-weight:600}"
-        "button:focus,a:focus,select:focus{outline:3px solid #1769aa;outline-offset:2px}form{margin:1.25rem 0}"
-        "table{border-collapse:collapse;width:100%}td,th{padding:.5rem;border-bottom:1px solid #ddd;text-align:left}"
-        ".disabled{color:#666}</style></head><body>"
-        f"{body}</body></html>",
+        "<link rel='stylesheet' href='/companion.css'></head><body>"
+        "<a class='skip-link' href='#workspace'>Skip to content</a><div class='app-shell'>"
+        "<aside class='sidebar'><a class='brand' href='/'><span class='brand-icon' aria-hidden='true'>♫</span>"
+        "<span>Explicit Fix<small>Spotify playlist companion</small></span></a>"
+        "<nav aria-label='Workspace'><a href='/'>Overview</a>"
+        f"<a href='/playlists'{library_current}>Playlist library</a>"
+        f"<a href='/clean-all'{batch_current}>Batch cleaning</a></nav></aside>"
+        "<main id='workspace' tabindex='-1' class='workspace'>"
+        f"<div class='workbar'>{html.escape(title)}</div><div class='content'>{body}</div>"
+        "</main></div></body></html>",
         status_code=status_code,
     )
 
 
 def _wants_json(request: Request) -> bool:
     return request.query_params.get("format") == "json" or "application/json" in request.headers.get("accept", "")
+
+
+def _omission_list(items: list[dict]) -> str:
+    return "".join(
+        f"<li><strong>{html.escape(str(item.get('name') or 'Unavailable item'))}</strong>"
+        f" — {html.escape(str(item['reason']))}</li>"
+        for item in items
+    )
 
 
 def _spotify_link(value: object) -> str | None:
@@ -118,9 +133,13 @@ def create_app(
     def error_response(request: Request, message: str, status_code: int) -> Response:
         if _wants_json(request):
             return JSONResponse({"ok": False, "error": message}, status_code=status_code)
+        next_action = "<a class='button' href='/login'>Connect Spotify</a>" if status_code == 401 else (
+            "<a class='button secondary' href='/playlists'>Back to playlist library</a>"
+        )
         return _page(
             "Request could not be completed",
-            f"<h1>Request could not be completed</h1><p class='error'>{html.escape(message)}</p><p><a href='/'>Return home</a></p>",
+            f"<h1>Request could not be completed</h1><p class='error'>{html.escape(message)}</p>"
+            f"<div class='actions'>{next_action}<a href='/'>Return home</a></div>",
             status_code,
         )
 
@@ -152,6 +171,28 @@ def create_app(
             raise SpotifyForbidden("The CSRF token is missing or invalid.")
         return data
 
+    def choice_submission(data: dict) -> tuple[bool, dict[int, str | None]]:
+        """Parse only an explicit choice submission; an old empty seal keeps its draft."""
+        choices: dict[int, str | None] = {}
+        if "choices" in data:
+            raw = data["choices"]
+            if not isinstance(raw, dict):
+                raise StoreError("Choices must be an object keyed by occurrence position.")
+            entries = raw.items()
+            submitted = True
+        else:
+            entries = ((key.removeprefix("choice_"), value) for key, value in data.items() if key.startswith("choice_"))
+            submitted = any(key.startswith("choice_") for key in data)
+        for key, value in entries:
+            if not isinstance(value, (str, type(None))):
+                raise StoreError("A choice must be an offered evidence ID or null.")
+            try:
+                position = int(key)
+            except (TypeError, ValueError):
+                raise StoreError("A choice position is invalid.") from None
+            choices[position] = value or None
+        return submitted, choices
+
     @app.exception_handler(SpotifyError)
     async def spotify_error(request: Request, exc: SpotifyError) -> Response:
         return error_response(request, str(exc), exc.status_code)
@@ -163,6 +204,10 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/companion.css", include_in_schema=False)
+    async def companion_styles() -> FileResponse:
+        return FileResponse(STYLES_PATH, media_type="text/css")
 
     @app.get("/")
     async def landing(request: Request) -> Response:
@@ -178,7 +223,12 @@ def create_app(
                 }
             )
         else:
-            response = FileResponse(HOMEPAGE_PATH, media_type="text/html")
+            home = HOMEPAGE_PATH.read_text(encoding="utf-8").replace('href="http://127.0.0.1:8000/', 'href="/')
+            if session.user_id:
+                home = home.replace('href="/login">Connect Spotify', 'href="/playlists">Browse your playlists')
+                home = home.replace('class="button secondary" href="/playlists">Open playlist library',
+                                    'class="button secondary" href="/clean-all">Batch cleaning')
+            response = HTMLResponse(home)
         if created:
             _set_session_cookie(response, session, settings)
         return response
@@ -228,7 +278,7 @@ def create_app(
         for item in summaries:
             name = html.escape(item.name)
             if item.eligible:
-                action = f"<a href='/playlists/{item.id}/scan'>Scan</a>"
+                action = f"<a class='button compact' href='/playlists/{item.id}/scan'>Scan</a>"
             else:
                 action = f"<span class='disabled'>{html.escape(item.disabled_reason or 'Not eligible')}</span>"
             rows.append(f"<tr><td>{name}</td><td>{action}</td></tr>")
@@ -236,7 +286,8 @@ def create_app(
         return _page(
             "Playlists",
             "<h1>Your playlists</h1><p>Owned, non-collaborative playlists can be scanned. Other playlists remain visible with a reason.</p>"
-            f"<table><thead><tr><th>Playlist</th><th>Read-only scan</th></tr></thead><tbody>{table}</tbody></table><p><a href='/'>Home</a></p>",
+            "<div class='table-scroll' role='region' aria-label='Playlist library' tabindex='0'>"
+            f"<table><thead><tr><th>Playlist</th><th>Read-only scan</th></tr></thead><tbody>{table}</tbody></table></div>",
         )
 
     @app.get("/clean-all")
@@ -337,9 +388,10 @@ def create_app(
             "Stable scan",
             f"<h1>{html.escape(result.playlist_name)}</h1><p>Stable snapshot: <code>{html.escape(result.snapshot_after)}</code>. "
             "Every returned slot is preserved in order, including duplicates and null/local/episode items.</p>"
+            "<div class='table-scroll' role='region' aria-label='Scanned tracks' tabindex='0'>"
             "<table><thead><tr><th>Position</th><th>Name</th><th>Artists</th><th>Type</th><th>Explicit flag</th><th>Local</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table>"
-            f"<p><a href='/scans/{stored_scan.id}/review'>Review clean-candidate evidence</a></p>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+            f"<p><a class='button' href='/scans/{stored_scan.id}/review'>Review clean-candidate evidence</a></p>"
             "<p><a href='/playlists'>Back to playlists</a></p>",
         )
 
@@ -353,13 +405,21 @@ def create_app(
             return JSONResponse(payload)
         rows = []
         offered = payload["offered_candidates"]
+        saved_choices = payload["draft_choices"]
+        omissions = {item["position"]: item for item in payload["copy_omissions"]}
         for occurrence in payload["occurrences"]:
             position = occurrence["position"]
             options = offered.get(position, [])
             original_name = html.escape(occurrence.get("name") or "Unavailable")
             original_artists = html.escape(", ".join(occurrence.get("artists") or []) or "Unknown artist")
-            explicit_status = html.escape(occurrence.get("explicit_status") or "unknown")
-            choices = ["<option value=''>Keep this original occurrence</option>"]
+            explicit_status = html.escape((occurrence.get("explicit_status") or "unknown").replace("_", " "))
+            saved_choice = saved_choices.get(str(position)) if str(position) in saved_choices else None
+            choice_was_saved = str(position) in saved_choices
+            selected_evidence = saved_choice if choice_was_saved else (str(options[0]["evidence_id"]) if options else None)
+            selected_found = any(str(item["evidence_id"]) == selected_evidence for item in options)
+            blank_selected = selected_evidence is None or not selected_found
+            blank_label = "Omit this unavailable source occurrence" if position in omissions else "Keep this original occurrence"
+            choices = [f"<option value=''{' selected' if blank_selected else ''}>{blank_label}</option>"]
             candidates = []
             for item in options:
                 evidence_id = html.escape(str(item["evidence_id"]), quote=True)
@@ -368,9 +428,15 @@ def create_app(
                 reasons = html.escape(", ".join(item.get("reasons") or []) or "No additional reasons supplied")
                 audition = _spotify_link(item.get("link"))
                 link = f" <a href='{html.escape(audition, quote=True)}'>Audition on Spotify</a>" if audition else ""
-                choices.append(f"<option value='{evidence_id}'>{name} — {artists}</option>")
+                selected = " selected" if str(item["evidence_id"]) == selected_evidence else ""
+                choices.append(f"<option value='{evidence_id}'{selected}>{name} — {artists}</option>")
                 candidates.append(f"<li><strong>{name}</strong> — {artists}; evidence reasons: {reasons}.{link}</li>")
-            candidate_detail = "".join(candidates) or "<li>No supported candidate; original remains.</li>"
+            if candidates:
+                candidate_detail = "".join(candidates)
+            elif position in omissions:
+                candidate_detail = "<li>No supported candidate; this unavailable source occurrence will be omitted.</li>"
+            else:
+                candidate_detail = "<li>No supported candidate; original remains.</li>"
             rows.append(
                 f"<tr><td>{position}</td><td><strong>{original_name}</strong><br><span class='muted'>{original_artists}; "
                 f"explicit status: {explicit_status}</span></td><td><ul>{candidate_detail}</ul>"
@@ -378,18 +444,29 @@ def create_app(
                 f"<select id='choice-{position}' name='choice_{position}'>{''.join(choices)}</select></td></tr>"
             )
         saved = "<p class='notice' role='status'>Choices saved. You may now seal the plan.</p>" if request.query_params.get("saved") == "1" else ""
+        if omissions:
+            omission_items = _omission_list(payload["copy_omissions"])
+            omission_notice = (
+                f"<div class='notice' role='status'><strong>{len(omissions)} source occurrence(s) will be omitted "
+                "from the private copy unless replaced.</strong><ul>"
+                f"{omission_items}</ul><p>The source playlist will not be changed.</p></div>"
+            )
+        else:
+            omission_notice = ""
         return _page(
             "Candidate review",
             f"<h1>{html.escape(payload['playlist_name'])}</h1>"
-            "<p>Original is the default for every occurrence. Candidate evidence is not catalog truth; audition before approval.</p>"
-            f"{saved}<form method='post' action='/scans/{html.escape(scan_id, quote=True)}/choices'>"
+            "<p>Playable originals are kept by default. Unavailable originals are omitted unless replaced. "
+            "Candidate evidence is not catalog truth; audition before approval.</p>"
+            f"{omission_notice}{saved}<form class='review-form' method='post' action='/scans/{html.escape(scan_id, quote=True)}/choices'>"
             f"<input type='hidden' name='csrf_token' value='{html.escape(session.csrf_token, quote=True)}'>"
-            f"<table><thead><tr><th>Position</th><th>Original occurrence</th><th>Offered evidence and choice</th></tr></thead><tbody>{''.join(rows)}</tbody></table>"
-            "<button type='submit'>Save choices</button></form>"
-            f"<form method='post' action='/scans/{html.escape(scan_id, quote=True)}/seal'>"
-            f"<input type='hidden' name='csrf_token' value='{html.escape(session.csrf_token, quote=True)}'>"
-            "<button type='submit'>Seal private-copy plan</button></form>"
-            "<p class='muted'>If no replacement is selected, sealing does not create a plan or write anything.</p>",
+            f"<div class='review-toolbar'><div><strong>Candidate choices</strong><span>Review and save before creating the private-copy plan.</span></div>"
+            f"<div class='review-actions'><button type='submit' class='secondary'>Save choices</button>"
+            f"<button type='submit' formaction='/scans/{html.escape(scan_id, quote=True)}/seal'>Seal private-copy plan</button></div></div>"
+            "<div class='table-scroll choices-table' role='region' aria-label='Track choices' tabindex='0'>"
+            f"<table><thead><tr><th>#</th><th>Original track</th><th>Clean version</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+            "</form>"
+            "<p class='muted'>Sealing requires at least one approved replacement or one surfaced omission; it never writes to the source.</p>",
         )
 
     @app.post("/scans/{scan_id}/choices")
@@ -398,22 +475,7 @@ def create_app(
         if isinstance(session, Response):
             return session
         data = await mutation(request, session)
-        choices: dict[int, str | None] = {}
-        if "choices" in data:
-            raw = data["choices"]
-            if not isinstance(raw, dict):
-                raise StoreError("Choices must be an object keyed by occurrence position.")
-            entries = raw.items()
-        else:
-            entries = ((key.removeprefix("choice_"), value) for key, value in data.items() if key.startswith("choice_"))
-        for key, value in entries:
-            if not isinstance(value, (str, type(None))):
-                raise StoreError("A choice must be an offered evidence ID or null.")
-            try:
-                position = int(key)
-            except (TypeError, ValueError):
-                raise StoreError("A choice position is invalid.") from None
-            choices[position] = value or None
+        _, choices = choice_submission(data)
         plans.set_choices(session.user_id, scan_id, choices)
         if not _wants_json(request):
             return RedirectResponse(f"/scans/{scan_id}/review?saved=1", status_code=303)
@@ -424,8 +486,10 @@ def create_app(
         session = authenticated_session(request, "Connect Spotify to seal a plan.")
         if isinstance(session, Response):
             return session
-        await mutation(request, session)
-        plan = await plans.seal(session.id, session.user_id, scan_id)
+        data = await mutation(request, session)
+        submitted, choices = choice_submission(data)
+        choice_snapshot = plans.set_choices(session.user_id, scan_id, choices) if submitted else None
+        plan = await plans.seal(session.id, session.user_id, scan_id, choices=choice_snapshot)
         if not _wants_json(request):
             return RedirectResponse(f"/plans/{plan.id}", status_code=303)
         return JSONResponse({"plan_id": plan.id, "plan_hash": plan.plan_hash, "url": f"/plans/{plan.id}"})
@@ -452,11 +516,16 @@ def create_app(
                 f"<p><a href='/plans/{html.escape(plan.id, quote=True)}/reauthorize'>"
                 "Authorize private-copy permission</a> to apply this plan.</p>"
             )
+        omission_items = _omission_list(plan.omissions)
+        omission_summary = (
+            f"<p>{len(plan.omissions)} unavailable source occurrence(s) will be omitted.</p><ul>{omission_items}</ul>"
+            if plan.omissions else "<p>No source occurrences will be omitted.</p>"
+        )
         return _page(
             "Sealed plan",
             f"<h1>Sealed private-copy plan</h1><p>Plan hash: <code>{plan.plan_hash}</code></p>"
             f"<p>{len(plan.approvals)} approved occurrence replacement(s); the source remains untouched.</p>"
-            + action,
+            + omission_summary + action,
         )
 
     @app.get("/plans/{plan_id}/reauthorize")
@@ -520,17 +589,22 @@ def create_app(
             controls += (
                 f"<form method='post' action='/jobs/{html.escape(job_id, quote=True)}/cancel'>"
                 f"<input type='hidden' name='csrf_token' value='{html.escape(session.csrf_token, quote=True)}'>"
-                "<button type='submit'>Cancel job</button></form>"
+                "<button type='submit' class='secondary'>Cancel job</button></form>"
             )
         partial_warning = (
             "<p class='error'>A partial destination may have been retained. Inspect it before taking any further action.</p>"
             if payload["status"] == "partial" else ""
         )
+        omission_items = _omission_list(payload["omissions"])
+        omission_summary = (
+            f"<p>Omitted unavailable source occurrences: {payload['omitted_occurrences']}.</p>"
+            f"<ul>{omission_items}</ul>"
+        )
         return _page(
             "Private-copy job",
             f"<h1>Private-copy job</h1><p class='status' role='status'>Status: {status}</p>"
             f"<p>Approved replacements: {payload['approved_replacements']}; completed chunks: {payload['next_chunk']}.</p>"
-            f"{destination_html}{error_html}{partial_warning}{controls}",
+            f"{omission_summary}{destination_html}{error_html}{partial_warning}{controls}",
         )
 
     @app.post("/jobs/{job_id}/resume")

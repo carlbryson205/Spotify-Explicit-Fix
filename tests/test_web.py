@@ -62,12 +62,18 @@ def test_homepage_serves_static_navigation_without_credentials(settings: Setting
     app = create_app(settings, transport=httpx.MockTransport(lambda _request: httpx.Response(500)))
     with TestClient(app) as browser:
         response = browser.get("/")
+        styles = browser.get("/companion.css")
+        library = browser.get("/playlists")
 
     assert response.status_code == 200
     assert "Account status" in response.text
-    assert 'href="http://127.0.0.1:8000/login"' in response.text
-    assert 'href="http://127.0.0.1:8000/playlists"' in response.text
-    assert 'href="http://127.0.0.1:8000/clean-all"' in response.text
+    assert 'href="/login"' in response.text
+    assert 'href="/playlists"' in response.text
+    assert 'href="/clean-all"' in response.text
+    assert 'href="./companion.css"' in response.text
+    assert styles.status_code == 200 and styles.headers["content-type"].startswith("text/css")
+    assert library.status_code == 401
+    assert "href='/companion.css'" in library.text and "href='/login'>Connect Spotify" in library.text
     assert "python -m spotify_explicit_fix.web" in response.text
     assert "Spotify API" in response.text
     assert "csrf_token" not in response.text
@@ -577,6 +583,33 @@ def _browser_review_fixture(settings: Settings):
 
 def test_review_browser_form_escapes_content_and_accepts_only_offered_evidence(settings: Settings):
     app, session, scan, evidence_id = _browser_review_fixture(settings)
+    later_evidence_id = "aaaa-later-offered"
+    later_candidate_id = "C" * 22
+    with app.state.store._connect() as db:
+        db.execute(
+            "INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)",
+            (
+                later_evidence_id,
+                scan.id,
+                "spotify-user",
+                0,
+                canonical_json(
+                    Candidate(
+                        later_candidate_id,
+                        f"spotify:track:{later_candidate_id}",
+                        "<script>source</script>",
+                        ("Artist",),
+                        None,
+                        90,
+                        ("later supported option",),
+                    ).to_dict()
+                    | {"selectable": True}
+                ),
+                "test",
+                time.time(),
+                time.time() + 600,
+            ),
+        )
     with TestClient(app, follow_redirects=False) as browser:
         browser.cookies.set("spotify_explicit_fix_session", session.id)
         review = browser.get(f"/scans/{scan.id}/review")
@@ -602,6 +635,11 @@ def test_review_browser_form_escapes_content_and_accepts_only_offered_evidence(s
         )
     assert review.status_code == 200
     assert "name='choice_0'" in review.text
+    assert f"<option value='{evidence_id}' selected>" in review.text
+    assert f"<option value='{later_evidence_id}'>" in review.text
+    songs_start = review.text.index("<table")
+    assert review.text.index("Save choices") < songs_start
+    assert review.text.index("Seal private-copy plan") < songs_start
     assert "&lt;script&gt;source&lt;/script&gt;" in review.text
     assert "<script>source</script>" not in review.text
     assert f"https://open.spotify.com/track/{'B' * 22}" in review.text
@@ -610,23 +648,93 @@ def test_review_browser_form_escapes_content_and_accepts_only_offered_evidence(s
     assert saved.status_code == 303 and saved.headers["location"] == f"/scans/{scan.id}/review?saved=1"
 
 
-def test_review_form_seal_and_plan_reauthorization_are_browser_operable(settings: Settings):
-    app, session, scan, evidence_id = _browser_review_fixture(settings)
+def test_review_browser_preserves_manual_keep_choice_after_saving(settings: Settings):
+    app, session, scan, _evidence_id = _browser_review_fixture(settings)
     with TestClient(app, follow_redirects=False) as browser:
         browser.cookies.set("spotify_explicit_fix_session", session.id)
         saved = browser.post(
             f"/scans/{scan.id}/choices",
+            data={"csrf_token": session.csrf_token, "choice_0": ""},
+            headers={"Origin": settings.origin},
+        )
+        review = browser.get(saved.headers["location"])
+
+    assert saved.status_code == 303
+    assert "<option value='' selected>Keep this original occurrence</option>" in review.text
+
+
+def test_review_form_seal_and_plan_reauthorization_are_browser_operable(settings: Settings):
+    app, session, scan, evidence_id = _browser_review_fixture(settings)
+    with TestClient(app, follow_redirects=False) as browser:
+        browser.cookies.set("spotify_explicit_fix_session", session.id)
+        review = browser.get(f"/scans/{scan.id}/review")
+        sealed = browser.post(
+            f"/scans/{scan.id}/seal",
             data={"csrf_token": session.csrf_token, "choice_0": evidence_id},
             headers={"Origin": settings.origin},
         )
+        plan = browser.get(sealed.headers["location"])
+    sealed_plan = app.state.plans.get_plan("spotify-user", sealed.headers["location"].rsplit("/", 1)[-1])
+    assert f"<option value='{evidence_id}' selected>" in review.text
+    assert sealed.status_code == 303, sealed.text
+    assert sealed_plan.approvals == [
+        {"position": 0, "evidence_id": evidence_id, "uri": f"spotify:track:{'B' * 22}"}
+    ]
+    assert "Authorize private-copy permission" in plan.text
+    assert "/reauthorize" in plan.text
+
+
+def test_review_and_plan_pages_surface_unavailable_source_omission(settings: Settings):
+    store = initialized_store(settings)
+    session = bound_session(store)
+    source_id = "A" * 22
+    wrapper = {"item": None}
+
+    def source_preflight(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/playlists/{source_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": source_id,
+                    "name": "Source",
+                    "owner": {"id": "spotify-user"},
+                    "collaborative": False,
+                    "snapshot_id": "snap",
+                },
+            )
+        if request.url.path == f"/v1/playlists/{source_id}/items":
+            return httpx.Response(200, json={"items": [wrapper], "total": 1})
+        raise AssertionError(f"unexpected Spotify endpoint: {request.url.path}")
+
+    app = create_app(settings, store=store, transport=httpx.MockTransport(source_preflight))
+    occurrence = normalize_occurrence(wrapper, 0)
+    scan = app.state.plans.persist_scan(
+        "spotify-user",
+        ScanResult(source_id, "Source", "snap", "snap", False, True, 1, (occurrence,)),
+    )
+
+    with TestClient(app, follow_redirects=False) as browser:
+        browser.cookies.set("spotify_explicit_fix_session", session.id)
+        review = browser.get(f"/scans/{scan.id}/review")
+        saved = browser.post(
+            f"/scans/{scan.id}/choices",
+            data={"csrf_token": session.csrf_token, "choice_0": ""},
+            headers={"Origin": settings.origin},
+        )
+        saved_review = browser.get(saved.headers["location"])
         sealed = browser.post(
             f"/scans/{scan.id}/seal",
             data={"csrf_token": session.csrf_token},
             headers={"Origin": settings.origin},
         )
         plan = browser.get(sealed.headers["location"])
+
+    assert review.status_code == 200
+    assert "1 source occurrence(s) will be omitted" in review.text
+    assert "Omit this unavailable source occurrence" in review.text
+    assert "null or unavailable slot" in review.text
     assert saved.status_code == 303
-    assert sealed.status_code == 303, sealed.text
+    assert "<option value='' selected>Omit this unavailable source occurrence</option>" in saved_review.text
     assert sealed.status_code == 303
-    assert "Authorize private-copy permission" in plan.text
-    assert "/reauthorize" in plan.text
+    assert "1 unavailable source occurrence(s) will be omitted" in plan.text
+    assert "the source remains untouched" in plan.text

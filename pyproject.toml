@@ -19,7 +19,7 @@ spotify-explicit-fix-demo = "spotify_explicit_fix.cli:main"
 spotify-explicit-fix-web = "spotify_explicit_fix.web.__main__:main"
 
 [tool.setuptools.package-data]
-spotify_explicit_fix = ["web/static/*.html"]
+spotify_explicit_fix = ["web/static/*.html", "web/static/*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

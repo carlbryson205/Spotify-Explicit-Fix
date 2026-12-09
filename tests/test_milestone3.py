@@ -226,7 +226,7 @@ def test_choices_reject_arbitrary_ids_and_sealed_plan_preserves_duplicate_order(
     assert plan.plan_hash and plan.before_uris != plan.after_uris
 
 
-def test_local_or_null_scan_disables_private_copy(tmp_path: Path):
+def test_null_scan_seals_an_omission_only_private_copy(tmp_path: Path):
     settings = settings_for(tmp_path / "lossless.sqlite3")
     store = Store(settings.database_path, settings.encryption_key)
     store.initialize()
@@ -235,8 +235,16 @@ def test_local_or_null_scan_disables_private_copy(tmp_path: Path):
     service = PlanService(store, PlanClient([{"item": None}]), PlaylistScanner(PlanClient([]), store))
     scan = service.persist_scan("user", result)
     assert not scan.lossless
-    with pytest.raises(StoreError, match="losslessly"):
-        asyncio.run(service.seal("session", "user", scan.id))
+    plan = asyncio.run(service.seal("session", "user", scan.id))
+    assert plan.after_uris == []
+    assert plan.omissions == [
+        {
+            "position": 0,
+            "name": None,
+            "uri": None,
+            "reason": "Position 0 is a null or unavailable slot and cannot be copied losslessly.",
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -247,7 +255,7 @@ def test_local_or_null_scan_disables_private_copy(tmp_path: Path):
         ({"restriction_reason": "product"}, "restricted"),
     ],
 )
-def test_known_unavailable_source_blocks_copy_but_unknown_is_allowed(
+def test_known_unavailable_source_is_omitted_but_unknown_is_retained(
     tmp_path: Path, availability: dict, expected_text: str
 ):
     settings = settings_for(tmp_path / f"availability-{expected_text[:3]}.sqlite3")
@@ -267,8 +275,9 @@ def test_known_unavailable_source_blocks_copy_but_unknown_is_allowed(
     service = PlanService(store, PlanClient([blocked_wrapper]), PlaylistScanner(PlanClient([]), store))
     blocked = service.persist_scan("user", blocked_result)
     assert not blocked.lossless and "Position 0" in blocked.lossless_reason
-    with pytest.raises(StoreError, match=expected_text):
-        asyncio.run(service.seal("session", "user", blocked.id))
+    plan = asyncio.run(service.seal("session", "user", blocked.id))
+    assert plan.after_uris == []
+    assert len(plan.omissions) == 1 and expected_text in plan.omissions[0]["reason"]
 
     unknown_wrapper = {"item": source_item() | {"restrictions": {}, "is_playable": None}}
     unknown_result = ScanResult(
@@ -282,6 +291,58 @@ def test_known_unavailable_source_blocks_copy_but_unknown_is_allowed(
         (normalize_occurrence(unknown_wrapper, 0),),
     )
     assert service.persist_scan("user", unknown_result).lossless
+
+
+def test_sealed_plan_omits_unplayable_occurrence_without_reordering_retained_items(tmp_path: Path):
+    settings = settings_for(tmp_path / "omission-order.sqlite3")
+    store = Store(settings.database_path, settings.encryption_key)
+    store.initialize()
+    third_id = "D" * 22
+    unavailable_id = "C" * 22
+    wrappers = [
+        {"item": source_item()},
+        {"item": source_item(f"spotify:track:{unavailable_id}") | {"is_playable": False}},
+        {"item": source_item(f"spotify:track:{third_id}") | {"explicit": False}},
+    ]
+    occurrences = tuple(normalize_occurrence(value, index) for index, value in enumerate(wrappers))
+    result = ScanResult(SOURCE_ID, "Source", "snap", "snap", False, True, len(wrappers), occurrences)
+    client = PlanClient(wrappers)
+    service = PlanService(store, client, PlaylistScanner(client, store))
+    scan = service.persist_scan("user", result)
+    now = time.time()
+    evidence_id = "evidence-order"
+    with store._connect() as db:
+        db.execute(
+            "INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)",
+            (
+                evidence_id,
+                scan.id,
+                "user",
+                0,
+                canonical_json(
+                    Candidate(
+                        CANDIDATE_ID,
+                        f"spotify:track:{CANDIDATE_ID}",
+                        "Signal Fire",
+                        ("North Star",),
+                        None,
+                        100,
+                        ("supported",),
+                    ).to_dict()
+                    | {"selectable": True}
+                ),
+                "spotify-evidence-v1",
+                now,
+                now + 1000,
+            ),
+        )
+    service.set_choices("user", scan.id, {0: evidence_id})
+
+    plan = asyncio.run(service.seal("session", "user", scan.id))
+
+    assert plan.after_uris == [f"spotify:track:{CANDIDATE_ID}", f"spotify:track:{third_id}"]
+    assert [item["position"] for item in plan.omissions] == [1]
+    assert f"spotify:track:{unavailable_id}" not in plan.after_uris
 
 
 def test_existing_scan_schema_migrates_conservatively_and_new_scan_persists(tmp_path: Path):
@@ -391,11 +452,15 @@ def test_job_chunks_101_items_and_persists_intent_before_each_post(tmp_path: Pat
     plan_id = "plan-id"
     with store._connect() as db:
         db.execute(
-            "INSERT INTO plans VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            """INSERT INTO plans(
+                   id,user_id,scan_id,source_playlist_id,source_name,source_snapshot,
+                   before_uris_json,before_hash,after_uris_json,after_hash,approvals_json,
+                   omissions_json,resolver_version,plan_hash,sealed_at,expires_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 plan_id,"user",scan.id,SOURCE_ID,"Source","snap",canonical_json(uris),value_hash(uris),
-                canonical_json(uris),value_hash(uris),canonical_json([{"position": 0}]),"spotify-evidence-v1",
-                value_hash({"uris": uris}),now,now + 1000,
+                canonical_json(uris),value_hash(uris),canonical_json([{"position": 0}]),canonical_json([]),
+                "spotify-evidence-v1",value_hash({"uris": uris}),now,now + 1000,
             ),
         )
 
